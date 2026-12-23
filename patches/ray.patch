@@ -1,0 +1,65 @@
+--- a/src/slic3r/GUI/GLCanvas3D.cpp
++++ b/src/slic3r/GUI/GLCanvas3D.cpp
+@@ -1,5 +1,6 @@
+ #include "libslic3r/libslic3r.h"
+ #include "GLCanvas3D.hpp"
++#include "MouseRayPair.hpp"
+ #include "WipeTowerPlacement.hpp"
+ #include "Overview/AssemblyStepsUtils.hpp"
+ #include "Overview/OverviewUtils.hpp"
+@@ -7121,10 +7122,13 @@
+ 
+ Linef3 GLCanvas3D::mouse_ray(const Point& mouse_pos)
+ {
+-    float z0 = 0.0f;
+-    float z1 = 1.0f;
++    if (!m_canvas)
++        return Linef3(Vec3d::Constant(DBL_MAX), Vec3d::Constant(DBL_MAX));
+     const Camera& camera = get_active_camera();
+-    return Linef3(_mouse_to_3d(camera, mouse_pos, &z0), _mouse_to_3d(camera, mouse_pos, &z1));
++    const Vec4i vp(camera.get_viewport().data());
++    const auto ray = StudioPerformance::ray_pair(camera.get_view_matrix().matrix(),
++        camera.get_projection_matrix().matrix(), vp, mouse_pos(0), vp[3] - (GLint)mouse_pos(1));
++    return Linef3(ray.first, ray.second);
+ }
+ 
+ double GLCanvas3D::get_size_proportional_to_max_bed_size(double factor) const
+@@ -8877,13 +8881,9 @@
+         picking_camera.set_type(Camera::EType::Ortho);
+         picking_camera.apply_viewport(0, 0, 1, 1);
+ 
+-        float pick_eye_z = 0.0f;
+         const Camera& camera = get_active_camera();
+-        Vec3d pick_eye = _mouse_to_3d(camera, { m_mouse.position(0), m_mouse.position(1) }, &pick_eye_z);
+-
+-        float pick_target_z = 1.0f;
+-        Vec3d pick_target = _mouse_to_3d(camera, { m_mouse.position(0), m_mouse.position(1) }, &pick_target_z);
+-        picking_camera.look_at(pick_eye, pick_target, camera.get_dir_up());
++        const Linef3 ray = mouse_ray(Point(m_mouse.position(0), m_mouse.position(1)));
++        picking_camera.look_at(ray.a, ray.b, camera.get_dir_up());
+         picking_camera.apply_projection(_max_bounding_box(true, true, true,false));//need full volumes boundingbox,not limit_to_expand_plate
+ 
+         picking_camera.update_frustum();
+--- /dev/null
++++ b/src/slic3r/GUI/MouseRayPair.hpp
+@@ -0,0 +1,20 @@
++#pragma once
++#include <Eigen/Dense>
++#include <utility>
++
++namespace StudioPerformance {
++// Match igl::unproject for the two clip planes, sharing the camera inverse.
++inline std::pair<Eigen::Vector3d,Eigen::Vector3d> ray_pair(
++    const Eigen::Matrix4d &view, const Eigen::Matrix4d &projection,
++    const Eigen::Vector4i &viewport, double x, double y)
++{
++    const Eigen::Matrix4d inverse = (projection * view).inverse();
++    const double nx = (x - viewport[0]) / viewport[2] * 2.0 - 1.0;
++    const double ny = (y - viewport[1]) / viewport[3] * 2.0 - 1.0;
++    auto point = [&](double depth) -> Eigen::Vector3d {
++        const Eigen::Vector4d p = inverse * Eigen::Vector4d(nx, ny, depth, 1.);
++        return p.head<3>() / p[3];
++    };
++    return {point(-1.), point(1.)};
++}
++}

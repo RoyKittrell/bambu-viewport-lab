@@ -1,0 +1,55 @@
+--- a/src/slic3r/GUI/GLCanvas3D.cpp
++++ b/src/slic3r/GUI/GLCanvas3D.cpp
+@@ -5589,6 +5589,11 @@
+     if (!m_initialized)
+         return;
+ 
++#if defined(__WXOSX__)
++    // Resume the normal fallback cadence after the one pending camera frame.
++    if (m_render_fallback_timer.IsOneShot())
++        _ensure_render_fallback_running();
++#endif
+     const bool wants_more_frames = _do_idle_work();
+     // Stand the timer down once the scene has been quiet for a short while; the
+     // next canvas interaction re-arms it (and a healthy wxEVT_IDLE stops it
+@@ -5764,6 +5769,7 @@
+     // currently starved by a busy WKWebView tab (no-op elsewhere).
+     _ensure_render_fallback_running();
+ #endif
++    [[maybe_unused]] bool camera_changed = false;
+     // BBS: single snapshot
+     Plater::SingleSnapshot single(wxGetApp().plater());
+ 
+@@ -6252,6 +6258,7 @@
+ #endif
+                 }
+ 
++                camera_changed = true;
+                 m_dirty = true;
+             }
+             if (m_mouse.is_move_threshold_met(pos)) {
+@@ -6280,6 +6287,7 @@
+ #endif
+ 
+                 camera.set_target(camera.get_target() + orig - cur_pos);
++                camera_changed = true;
+                 m_dirty = true;
+                 m_mouse.ignore_right_up = true;
+             }
+@@ -6513,6 +6521,16 @@
+             }
+         }
+     }
++
++#if defined(__WXOSX__)
++    // Request one early redraw for camera motion. Later events update the
++    // camera without moving this deadline. A normal idle pass cancels it.
++    if (m_canvas_type == CanvasView3D && camera_changed &&
++        m_gizmos.get_current_type() == GLGizmosManager::Undefined) {
++        if (!m_render_fallback_timer.IsOneShot())
++            m_render_fallback_timer.StartOnce(1);
++    }
++#endif
+ 
+     if (m_moving)
+         show_sinking_contours();

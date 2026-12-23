@@ -1,0 +1,18 @@
+--- a/src/slic3r/GUI/GLCanvas3D.cpp
++++ b/src/slic3r/GUI/GLCanvas3D.cpp
+@@ -5790,6 +5790,15 @@
+         }
+         m_mouse.position = evt.Leaving() ? Vec2d(-1.0, -1.0) : pos.cast<double>();
+         m_tooltip.set_in_imgui(true);
++#if defined(__WXOSX__)
++        // Let idle or the macOS fallback timer render passive overlay motion.
++        // Keep synchronous frames for input transitions and interactive tools.
++        if (evt.Moving() && !m_mouse.dragging && m_tooltip.is_empty() &&
++            m_gizmos.get_current_type() == GLGizmosManager::Undefined) {
++            m_dirty = true;
++            return;
++        }
++#endif
+         render();
+ #ifdef SLIC3R_DEBUG_MOUSE_EVENTS
+         printf((format_mouse_event_debug_message(evt) + " - Consumed by ImGUI\n").c_str());

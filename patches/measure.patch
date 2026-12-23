@@ -1,0 +1,192 @@
+--- a/src/slic3r/GUI/GLCanvas3D.cpp
++++ b/src/slic3r/GUI/GLCanvas3D.cpp
+@@ -1,3 +1,4 @@
++#include <fstream>
+ #include "libslic3r/libslic3r.h"
+ #include "GLCanvas3D.hpp"
+ #include "WipeTowerPlacement.hpp"
+@@ -1856,6 +1857,71 @@
+     m_dirty = true;
+ }
+ 
++
++namespace {
++using FrameClock = std::chrono::steady_clock;
++struct CameraProbe final : wxTimer {
++    GLCanvas3D* canvas=nullptr;
++    Camera original;
++    FrameClock::time_point start;
++    int index=0, timeouts=0;
++    bool pending=false, timer=false;
++    struct Row { int index; bool fallback,early,timer; double draw,swap; };
++    std::vector<Row> rows;
++    bool early() const { return index%4==1 || index%4==2; }
++    bool fallback() const { return (index/4)%2==1; }
++    void finish(FrameClock::time_point draw) {
++        if (!pending || draw<start) return;
++        const auto now=FrameClock::now();
++        rows.push_back({index,fallback(),early(),timer,
++            std::chrono::duration<double,std::milli>(draw-start).count(),
++            std::chrono::duration<double,std::milli>(now-start).count()});
++        pending=false;
++    }
++    void Notify() override {
++        auto* plater=wxGetApp().plater();
++        if (!canvas || !plater || plater->get_view3D_canvas3D()!=canvas) {
++            Stop(); pending=false; canvas=nullptr; return;
++        }
++        auto& camera=plater->get_camera();
++        if (pending) {
++            if (FrameClock::now()-start<std::chrono::milliseconds(500)) return;
++            ++timeouts; pending=false;
++        }
++        index++;
++        if (index>=160 || !canvas->get_wxglcanvas()->IsShownOnScreen()) {
++            Stop();
++            camera=original;
++            canvas->set_as_dirty();
++            canvas=nullptr;
++            std::ofstream file(Slic3r::data_dir()+"/camera-probe.csv");
++            file<<"index,fallback,early,timer,draw_ms,swap_ms\n";
++            for(auto r:rows) file<<r.index<<","<<r.fallback<<","<<r.early<<","<<r.timer<<","<<r.draw<<","<<r.swap<<"\n";
++            file.close();
++            wxMessageBox(wxString::Format("Completed %d frames, %d timeouts. See camera-probe.csv.",int(rows.size()),timeouts),"Camera scheduling");
++            return;
++        }
++        start=FrameClock::now();
++        camera.rotate_on_sphere(.012,0.,true);
++        pending=true;
++        timer=false;
++        canvas->kick_render_fallback();
++    }
++};
++CameraProbe* probe=nullptr;
++}
++void measure_camera_schedule(GLCanvas3D& target) {
++    if (!probe) probe=new CameraProbe();
++    if (probe->IsRunning()) return;
++    probe->original=wxGetApp().plater()->get_camera();
++    probe->index=-1;
++    probe->timeouts=0;
++    probe->rows.clear();
++    probe->rows.reserve(160);
++    probe->canvas=&target;
++    probe->Start(50);
++}
++
+ void GLCanvas3D::kick_render_fallback()
+ {
+ #if defined(__WXOSX__)
+@@ -1868,6 +1934,8 @@
+     // idle resumes.
+     m_dirty = true;
+     _ensure_render_fallback_running();
++    if (probe && probe->canvas==this && probe->pending && probe->early() && !m_render_fallback_timer.IsOneShot())
++        m_render_fallback_timer.StartOnce(1);
+ #endif
+ }
+ 
+@@ -2976,6 +3044,7 @@
+ 
+ void GLCanvas3D::render(bool only_init)
+ {
++    const auto draw_start = FrameClock::now();
+     if (m_in_render) {
+         // if called recursively, return
+         m_dirty = true;
+@@ -3361,6 +3430,7 @@
+     ogl_manager.unbind_vao();
+     ogl_manager.clear_dirty();
+     m_canvas->SwapBuffers();
++    if (probe && probe->canvas==this) probe->finish(draw_start);
+ 
+     for (const auto& cb : m_frame_callback_list) {
+         cb();
+@@ -4696,6 +4766,7 @@
+ 
+ void GLCanvas3D::on_idle(wxIdleEvent& evt)
+ {
++    if (probe && probe->canvas==this && probe->pending && probe->fallback()) return;
+     if (!m_initialized)
+         return;
+ 
+@@ -5586,9 +5657,15 @@
+ 
+ void GLCanvas3D::on_render_fallback_timer(wxTimerEvent& evt)
+ {
++    if (probe && probe->canvas==this && probe->pending) probe->timer=true;
+     if (!m_initialized)
+         return;
+ 
++#if defined(__WXOSX__)
++    // Resume the normal fallback cadence after the one pending camera frame.
++    if (m_render_fallback_timer.IsOneShot())
++        _ensure_render_fallback_running();
++#endif
+     const bool wants_more_frames = _do_idle_work();
+     // Stand the timer down once the scene has been quiet for a short while; the
+     // next canvas interaction re-arms it (and a healthy wxEVT_IDLE stops it
+@@ -5764,6 +5841,7 @@
+     // currently starved by a busy WKWebView tab (no-op elsewhere).
+     _ensure_render_fallback_running();
+ #endif
++    [[maybe_unused]] bool camera_changed = false;
+     // BBS: single snapshot
+     Plater::SingleSnapshot single(wxGetApp().plater());
+ 
+@@ -6252,6 +6330,7 @@
+ #endif
+                 }
+ 
++                camera_changed = true;
+                 m_dirty = true;
+             }
+             if (m_mouse.is_move_threshold_met(pos)) {
+@@ -6280,6 +6359,7 @@
+ #endif
+ 
+                 camera.set_target(camera.get_target() + orig - cur_pos);
++                camera_changed = true;
+                 m_dirty = true;
+                 m_mouse.ignore_right_up = true;
+             }
+@@ -6513,6 +6593,16 @@
+             }
+         }
+     }
++
++#if defined(__WXOSX__)
++    // Request one early redraw for camera motion. Later events update the
++    // camera without moving this deadline. A normal idle pass cancels it.
++    if (m_canvas_type == CanvasView3D && camera_changed &&
++        m_gizmos.get_current_type() == GLGizmosManager::Undefined) {
++        if (!m_render_fallback_timer.IsOneShot())
++            m_render_fallback_timer.StartOnce(1);
++    }
++#endif
+ 
+     if (m_moving)
+         show_sinking_contours();
+--- a/src/slic3r/GUI/MainFrame.cpp
++++ b/src/slic3r/GUI/MainFrame.cpp
+@@ -3077,6 +3077,20 @@
+         wxGetApp().check_config_updates_from_menu();
+     });
+ 
++#if defined(__WXOSX__)
++    append_menu_item(helpMenu, wxID_ANY, "Measure camera scheduling",
++        "Benchmark camera updates for eight seconds", [](wxCommandEvent&) {
++        auto* plater = wxGetApp().plater();
++        auto* canvas = plater ? plater->get_view3D_canvas3D() : nullptr;
++        if (!canvas || !canvas->is_initialized() || !canvas->get_wxglcanvas() ||
++            !canvas->get_wxglcanvas()->IsShownOnScreen() || !canvas->get_volumes_count()) {
++            wxMessageBox("Open a model in Prepare first.", "Performance");
++            return;
++        }
++        extern void measure_camera_schedule(GLCanvas3D&);
++        measure_camera_schedule(*canvas);
++    });
++#endif
+      append_menu_item(helpMenu, wxID_ANY, _L("Open Network Test"), _L("Open Network Test"), [](wxCommandEvent&) {
+             NetworkTestDialog dlg(wxGetApp().mainframe);
+             dlg.ShowModal();
